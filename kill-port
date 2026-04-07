@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+#
+# kill-port — Kill process(es) listening on a given TCP port
+# https://github.com/Shirish-Singh/kill-port
+#
+# Usage:
+#   kill-port <port>          Gracefully kill (SIGTERM)
+#   kill-port <port> -f       Force kill (SIGKILL)
+#   kill-port <port> --dry    Show what would be killed, without killing
+#
+# Examples:
+#   kill-port 8080
+#   kill-port 3000 -f
+#   sudo kill-port 80
+
+set -euo pipefail
+
+VERSION="1.0.0"
+
+# ── Colours (disabled if not a terminal) ────────────────────────────
+if [ -t 1 ]; then
+  RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
+else
+  RED=''; GREEN=''; YELLOW=''; CYAN=''; NC=''
+fi
+
+# ── Usage ───────────────────────────────────────────────────────────
+usage() {
+  cat <<EOF
+${CYAN}kill-port${NC} v${VERSION} — kill process by port number
+
+${YELLOW}Usage:${NC}
+  kill-port <port> [options]
+
+${YELLOW}Options:${NC}
+  -f, --force     Force kill (SIGKILL instead of SIGTERM)
+  -d, --dry       Dry run — show what would be killed
+  -v, --version   Print version
+  -h, --help      Show this help
+
+${YELLOW}Examples:${NC}
+  kill-port 8080            # graceful kill
+  kill-port 3000 -f         # force kill
+  kill-port 5432 --dry      # see what's on port 5432
+  sudo kill-port 80         # for privileged ports
+EOF
+  exit 0
+}
+
+# ── Parse args ──────────────────────────────────────────────────────
+PORT=""
+SIGNAL="TERM"
+DRY_RUN=false
+
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)    usage ;;
+    -v|--version) echo "kill-port v${VERSION}"; exit 0 ;;
+    -f|--force)   SIGNAL="KILL" ;;
+    -d|--dry)     DRY_RUN=true ;;
+    *)
+      if [ -z "$PORT" ]; then
+        PORT="$arg"
+      else
+        echo -e "${RED}Error:${NC} unexpected argument '$arg'" >&2
+        echo "Run 'kill-port --help' for usage" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+if [ -z "$PORT" ]; then
+  echo -e "${RED}Error:${NC} port number required" >&2
+  echo "Run 'kill-port --help' for usage" >&2
+  exit 1
+fi
+
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  echo -e "${RED}Error:${NC} '$PORT' is not a valid port (1-65535)" >&2
+  exit 1
+fi
+
+# ── Find PIDs (macOS + Linux) ───────────────────────────────────────
+find_pids() {
+  if command -v lsof &>/dev/null; then
+    lsof -ti :"$PORT" 2>/dev/null || true
+  elif command -v ss &>/dev/null; then
+    ss -tlnp "sport = :$PORT" 2>/dev/null | grep -oP 'pid=\K[0-9]+' | sort -u || true
+  elif command -v fuser &>/dev/null; then
+    fuser "$PORT/tcp" 2>/dev/null | tr -s ' ' '\n' || true
+  else
+    echo -e "${RED}Error:${NC} need lsof, ss, or fuser — none found" >&2
+    exit 1
+  fi
+}
+
+PIDS=$(find_pids)
+
+if [ -z "$PIDS" ]; then
+  echo -e "${YELLOW}No process found on port ${PORT}${NC}"
+  exit 0
+fi
+
+# ── Kill (or dry-run) ──────────────────────────────────────────────
+KILLED=0
+for PID in $PIDS; do
+  NAME=$(ps -p "$PID" -o comm= 2>/dev/null || echo "unknown")
+
+  if $DRY_RUN; then
+    echo -e "${CYAN}[dry run]${NC} Would kill ${GREEN}${NAME}${NC} (PID ${PID}) on port ${PORT}"
+  else
+    if kill -s "$SIGNAL" "$PID" 2>/dev/null; then
+      echo -e "${GREEN}Killed${NC} ${NAME} (PID ${PID}) on port ${PORT} [SIG${SIGNAL}]"
+      KILLED=$((KILLED + 1))
+    else
+      echo -e "${RED}Failed${NC} to kill PID ${PID} — try: ${YELLOW}sudo kill-port ${PORT}${NC}" >&2
+    fi
+  fi
+done
+
+if ! $DRY_RUN && [ "$KILLED" -gt 0 ]; then
+  echo -e "${GREEN}Done.${NC} ${KILLED} process(es) killed on port ${PORT}"
+fi
